@@ -187,8 +187,9 @@ def _api_session(host):
   with _api_lock:
     s = _api_sessions.get(key)
     if s is None:
+      # Drop, don't close: another executor thread may still be mid-request on the old session.
       for k in [k for k in _api_sessions if k[0] == host]:
-        _api_sessions.pop(k).close()
+        del _api_sessions[k]
       s = _api_sessions[key] = _session(host)
     return s
 
