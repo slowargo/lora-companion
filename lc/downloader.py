@@ -28,6 +28,7 @@ JOBS_FILE = os.path.join(DATA_DIR, "downloads.json")
 DEFAULT_CONFIG = {"root": "", "exclude": [], "title_strip": []}
 ACTIVE = ("queued", "downloading", "info")
 CHUNK = 1 << 20
+RESOLVE_TTL = 600  # the page resolves a URL, then submits it: reuse that answer instead of asking Civitai again
 
 
 class Canceled(Exception):
@@ -175,6 +176,23 @@ def _session(host):
   return s
 
 
+_api_sessions = {}
+_api_lock = threading.Lock()
+
+
+def _api_session(host):
+  # One kept-alive session per host and credentials: a new session pays a TLS handshake (plus,
+  # without Slowargo's requests SSL cache, ~0.7s of CA bundle parsing) on every API call.
+  key = (host, _auth())
+  with _api_lock:
+    s = _api_sessions.get(key)
+    if s is None:
+      for k in [k for k in _api_sessions if k[0] == host]:
+        _api_sessions.pop(k).close()
+      s = _api_sessions[key] = _session(host)
+    return s
+
+
 def parse_url(url):
   u = urlparse(url.strip())
   host = (u.hostname or "").lower()
@@ -216,9 +234,30 @@ def _find_existing(sha256):
   return None
 
 
+_resolved = {}
+
+
 def resolve(url):
+  info = _resolve(url)
+  with _api_lock:
+    now = time.monotonic()
+    for k in [k for k, (t, _) in _resolved.items() if now - t > RESOLVE_TTL]:
+      del _resolved[k]
+    _resolved[url.strip()] = (now, info)
+  return dict(info)
+
+
+def _resolve_cached(url):
+  with _api_lock:
+    hit = _resolved.get(url.strip())
+  if hit and time.monotonic() - hit[0] <= RESOLVE_TTL:
+    return dict(hit[1])
+  return resolve(url)
+
+
+def _resolve(url):
   host, model, version = parse_url(url)
-  s = _session(host)
+  s = _api_session(host)
   if not version:
     versions = _get_json(s, f"https://{host}/api/v1/models/{model}").get("modelVersions") or []
     if not versions:
@@ -324,7 +363,7 @@ class Downloader:
       return [dict(j) for j in self.jobs]
 
   def submit(self, url, subdir, stem, note):
-    info = resolve(url)
+    info = _resolve_cached(url)
     cfg = load_config()
     if subdir not in subdirs(cfg):
       raise ValueError("unknown folder")
