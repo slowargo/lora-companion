@@ -315,9 +315,12 @@ function selectMenuEntry(menu, value) {
   const index = entries.findIndex((e) => e.textContent === value);
   if (index < 0) return;
   const filter = menu.querySelector(".comfy-context-menu-filter");
+  // Focus first: ComfyUI's ChangeTracker listens to every keydown on window (capture) and, unless
+  // the focused element is an input, serializes and diffs the whole graph on the next frame —
+  // hundreds of synthetic ArrowDowns with the canvas focused froze the UI for seconds.
+  filter?.focus({ preventScroll: true });
   filter?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft" }));
   for (let i = 0; i < index; i++) filter?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown" }));
-  filter?.focus({ preventScroll: true });
   const entry = entries[index];
   menu.scrollTop = entry.offsetTop - (menu.clientHeight - entry.offsetHeight) / 2;
 }
