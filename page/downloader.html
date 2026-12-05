@@ -187,8 +187,11 @@ function showResolved(info, keepStem) {
 }
 
 async function pickVariant() {
+  if (!resolved) return;
   const seq = ++resolveSeq;
   const untouched = $("stem").value === resolved.stem;
+  resolved = null;
+  $("submit").disabled = true;
   try {
     const info = await call(`/lora-companion/dl/resolve?url=${encodeURIComponent($("url").value.trim())}&file_id=${$("variant").value}`);
     if (seq === resolveSeq) showResolved(info, !untouched);
