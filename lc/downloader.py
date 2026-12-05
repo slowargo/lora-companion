@@ -25,7 +25,8 @@ DATA_DIR = os.path.join(folder_paths.get_user_directory(), "lora-companion")
 CONFIG_FILE = os.path.join(DATA_DIR, "downloader.json")
 AUTH_FILE = os.path.join(DATA_DIR, "civitai_auth.txt")
 JOBS_FILE = os.path.join(DATA_DIR, "downloads.json")
-DEFAULT_CONFIG = {"root": "", "exclude": [], "title_strip": []}
+DEFAULT_CONFIG = {"root": "", "exclude": [], "title_strip": [], "variants": []}
+WEIGHT_TYPES = ("Model", "Pruned Model", "UNet", "Diffusion Model")  # not Training Data / Config / VAE / Text Encoder
 ACTIVE = ("queued", "downloading", "info")
 CHUNK = 1 << 20
 RESOLVE_TTL = 600  # the page resolves a URL, then submits it: reuse that answer instead of asking Civitai again
@@ -66,7 +67,7 @@ def save_config(body):
   if "root" in body:
     cfg["root"] = str(body["root"]).strip().strip("/\\")
     root_dir(cfg)
-  for key in ("exclude", "title_strip"):
+  for key in ("exclude", "title_strip", "variants"):
     if key in body:
       cfg[key] = [str(v).strip() for v in body[key] if str(v).strip()]
   _write_json(CONFIG_FILE, cfg)
@@ -221,42 +222,43 @@ def _get_json(s, url):
   return r.json()
 
 
-def _find_existing(sha256):
-  sha256 = sha256.lower()
+def _find_existing(shas):
+  """Map each sha256 in `shas` to the loras-relative path of the local file that has it (one scan)."""
+  found = {}
   for dirpath, _, files in os.walk(loras_dir()):
     for f in files:
       if f.endswith(".rgthree-info.json"):
         try:
           with open(os.path.join(dirpath, f), encoding="utf-8") as fh:
-            if sha256 in fh.read().lower():
-              return os.path.relpath(os.path.join(dirpath, f[:-len(".rgthree-info.json")]), loras_dir())
+            text = fh.read().lower()
         except OSError:
-          pass
-  return None
+          continue
+        for sha in shas:
+          if sha not in found and sha in text:
+            found[sha] = os.path.relpath(os.path.join(dirpath, f[:-len(".rgthree-info.json")]), loras_dir())
+  return found
 
 
 _resolved = {}
 
 
-def resolve(url):
-  info = _resolve(url)
-  with _api_lock:
-    now = time.monotonic()
-    for k in [k for k, (t, _) in _resolved.items() if now - t > RESOLVE_TTL]:
-      del _resolved[k]
-    _resolved[url.strip()] = (now, info)
-  return dict(info)
+def _sha(f):
+  return ((f.get("hashes") or {}).get("SHA256") or "").lower()
 
 
-def _resolve_cached(url):
+def _download_url(v, f):
+  url = f.get("downloadUrl") or v.get("downloadUrl") or ""
+  return url if urlparse(url).hostname in ("civitai.com", "civitai.red") else ""
+
+
+def _lookup(url):
+  """The version's downloadable files, kept for RESOLVE_TTL: the page resolves a URL (and may switch
+  variants) before submitting it, so none of that should ask Civitai again."""
+  url = url.strip()
   with _api_lock:
-    hit = _resolved.get(url.strip())
+    hit = _resolved.get(url)
   if hit and time.monotonic() - hit[0] <= RESOLVE_TTL:
-    return dict(hit[1])
-  return resolve(url)
-
-
-def _resolve(url):
+    return hit[1:]
   host, model, version = parse_url(url)
   s = _api_session(host)
   if not version:
@@ -265,19 +267,52 @@ def _resolve(url):
       raise ValueError("model has no versions")
     version = versions[0]["id"]
   v = _get_json(s, f"https://{host}/api/v1/model-versions/{version}")
-  files = sorted((f for f in v.get("files") or [] if f.get("type") == "Model"),
-                 key=lambda f: not f.get("primary"))
+  files = sorted((f for f in v.get("files") or [] if f.get("type") in WEIGHT_TYPES), key=lambda f: not f.get("primary"))
   if not files:
     raise ValueError("version has no model file")
-  f = files[0]
+  files = [f for f in files if _download_url(v, f)]
+  if not files:
+    raise ValueError("unexpected download host")
+  existing = _find_existing({_sha(f) for f in files} - {""})
+  with _api_lock:
+    now = time.monotonic()
+    for k in [k for k, e in _resolved.items() if now - e[0] > RESOLVE_TTL]:
+      del _resolved[k]
+    _resolved[url] = (now, host, v, files, existing)
+  return host, v, files, existing
+
+
+def _label(f):
+  meta = f.get("metadata") or {}
+  return " ".join(str(meta[k]) for k in ("fp", "size", "format") if meta.get(k)) or f.get("name") or ""
+
+
+def _preferred(files):
+  """First file matching the earliest variant keyword: its metadata (fp/size/format) first, then the file name."""
+  for word in (w.lower() for w in load_config()["variants"]):
+    for f in files:
+      meta = f.get("metadata") or {}
+      if any(word in str(meta.get(k) or "").lower() for k in ("fp", "size", "format")):
+        return f
+    for f in files:
+      if re.search(r"(?<![a-z0-9])" + re.escape(word) + r"(?![a-z0-9])", (f.get("name") or "").lower()):
+        return f
+  return files[0]
+
+
+def resolve(url, file_id=""):
+  host, v, files, existing = _lookup(url)
+  if file_id:
+    f = next((f for f in files if str(f.get("id")) == file_id), None)
+    if f is None:
+      raise ValueError("file is not part of this version")
+  else:
+    f = _preferred(files)
   title = (v.get("model") or {}).get("name") or ""
   words = load_config()["title_strip"] + [w for w in [v.get("baseModel")] if w and w != "Other"]
   clean = clean_title(title, words)
-  sha256 = ((f.get("hashes") or {}).get("SHA256") or "").lower()
+  sha256 = _sha(f)
   ext = os.path.splitext(f.get("name") or "")[1]
-  download_url = f.get("downloadUrl") or v.get("downloadUrl") or ""
-  if urlparse(download_url).hostname not in ("civitai.com", "civitai.red"):
-    raise ValueError(f"unexpected download host in {download_url!r}")
   return {
     "host": host,
     "model_id": v.get("modelId"),
@@ -288,13 +323,16 @@ def _resolve(url):
     "version_name": v.get("name"),
     "base_model": v.get("baseModel"),
     "type": (v.get("model") or {}).get("type"),
+    "file_id": str(f.get("id")),
     "file_name": f.get("name"),
     "size": int((f.get("sizeKB") or 0) * 1024),
     "sha256": sha256,
-    "download_url": download_url,
+    "download_url": _download_url(v, f),
     "stem": default_stem(clean, f.get("name") or ""),
     "ext": ext if re.fullmatch(r"\.[A-Za-z0-9]+", ext) else ".safetensors",
-    "existing": _find_existing(sha256) if sha256 else None,
+    "existing": existing.get(sha256),
+    "files": [{"id": str(x.get("id")), "name": x.get("name"), "label": _label(x), "size": int((x.get("sizeKB") or 0) * 1024),
+               "existing": existing.get(_sha(x))} for x in files],
   }
 
 
@@ -363,8 +401,9 @@ class Downloader:
     with self.lock:
       return [dict(j) for j in self.jobs]
 
-  def submit(self, url, subdir, stem, note):
-    info = _resolve_cached(url)
+  def submit(self, url, subdir, stem, note, file_id):
+    info = resolve(url, file_id)
+    del info["files"]
     cfg = load_config()
     if subdir not in subdirs(cfg):
       raise ValueError("unknown folder")
@@ -500,8 +539,34 @@ class Downloader:
     if os.path.exists(target):
       raise ValueError("file already exists")
     os.rename(part, target)
+    st = os.stat(target)
+    job["digest"] = digest
+    job["digest_stat"] = [st.st_size, st.st_mtime_ns]
+
+  def _seed_rgthree_sha(self, job, target):
+    """Hand the digest computed while downloading to rgthree's stat-keyed sha256 index so its info
+    refresh does not re-read the whole file on the event loop (13GB = 16s stall). Only seeds if the
+    file is still exactly what was downloaded (a retry may run after the file was replaced)."""
+    digest, want = job.pop("digest", None), job.pop("digest_stat", None)
+    if not digest or not want:
+      return
+    rg = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "rgthree-comfy")
+    if not os.path.isdir(rg):
+      return
+    try:
+      st = os.stat(target)
+      if [st.st_size, st.st_mtime_ns] != want:
+        return
+      path = os.path.join(rg, "userdata", "info", "sha256-index.json")
+      index = _read_json(path, {})
+      index[os.path.normcase(os.path.abspath(target))] = {
+        "size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": digest}
+      _write_json(path, index)
+    except Exception as e:
+      logging.warning("%s could not seed rgthree sha256 index: %s", LOG, e)
 
   def _info(self, job, target):
+    self._seed_rgthree_sha(job, target)
     if job["note"]:
       # Seed the info file with the note: rgthree's refresh merges into it and pushes the result to
       # open tabs, which keep LoRA info cached until reloaded.

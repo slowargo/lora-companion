@@ -78,6 +78,8 @@ a:hover { text-decoration: underline; }
     <input id="cfg-exclude" type="text">
     <label for="cfg-strip">Words removed from the title (comma separated; the version's base model is always removed)</label>
     <input id="cfg-strip" type="text" placeholder="e.g. kr2, lora">
+    <label for="cfg-variants">Preferred file variants, best first (comma separated; matched against the file's precision/size/format, then its name)</label>
+    <input id="cfg-variants" type="text" placeholder="e.g. nvfp4, int8, fp8, bf16">
     <label for="cfg-auth">Civitai API key or cookie <span id="auth-state" class="muted"></span></label>
     <input id="cfg-auth" type="password" autocomplete="off" placeholder="leave empty to keep the current one">
     <div class="hint">API key: civitai.com → Account settings → API Keys. Or paste the request Cookie header from a logged-in civitai page.</div>
@@ -99,6 +101,7 @@ a:hover { text-decoration: underline; }
       <input id="stem" class="grow" type="text">
       <span class="ext" id="ext">.safetensors</span>
       <button id="stem-reset" title="Back to the default name">Reset</button>
+      <button id="stem-original" title="Use the original file name from Civitai">Original</button>
     </div>
     <label for="note">Additional Notes</label>
     <textarea id="note"></textarea>
@@ -139,6 +142,7 @@ function showConfig(cfg) {
   $("cfg-root").value = cfg.root;
   $("cfg-exclude").value = cfg.exclude.join(", ");
   $("cfg-strip").value = cfg.title_strip.join(", ");
+  $("cfg-variants").value = cfg.variants.join(", ");
   $("cfg-auth").value = "";
   $("auth-state").textContent = cfg.auth ? `(${cfg.auth} set)` : "(not set — most downloads need one)";
   const sel = $("subdir");
@@ -152,7 +156,8 @@ async function saveConfig(extra) {
   $("cfg-msg").textContent = "";
   try {
     showConfig(await call("/lora-companion/dl/config", {
-      root: $("cfg-root").value, exclude: list($("cfg-exclude").value), title_strip: list($("cfg-strip").value), ...extra,
+      root: $("cfg-root").value, exclude: list($("cfg-exclude").value), title_strip: list($("cfg-strip").value),
+      variants: list($("cfg-variants").value), ...extra,
     }));
     $("cfg-msg").textContent = "Saved.";
   } catch (e) {
@@ -165,18 +170,31 @@ $("cfg-save").onclick = () => saveConfig($("cfg-auth").value.trim() ? { auth: $(
 $("cfg-clear-auth").onclick = () => saveConfig({ auth: "" });
 $("subdir").onchange = () => store("lc-dl-subdir", $("subdir").value);
 
-function showResolved(info) {
+function showResolved(info, keepStem) {
   resolved = info;
   $("submit").disabled = !info;
   if (!info) return;
-  $("stem").value = info.stem;
+  if (!keepStem) $("stem").value = info.stem;
   $("ext").textContent = info.ext;
   const title = info.clean_title !== info.title ? `${esc(info.clean_title)} <span class="muted">(${esc(info.title)})</span>` : esc(info.title);
   $("preview").innerHTML = `<div class="preview">
     <b>${title}</b> · ${esc(info.version_name)}<br>
     <span class="muted">${esc(info.type)} · ${esc(info.base_model)} · ${esc(info.file_name)} · ${size(info.size)}</span>
     ${info.existing ? `<div class="warn">Already downloaded: ${esc(info.existing)}</div>` : ""}
+    ${info.files.length > 1 ? `<select id="variant">${info.files.map((f) => `<option value="${esc(f.id)}"${f.id === info.file_id ? " selected" : ""}>${esc(f.label)} · ${esc(f.name)} · ${size(f.size)}${f.existing ? " (downloaded)" : ""}</option>`).join("")}</select>` : ""}
   </div>`;
+  if ($("variant")) $("variant").onchange = pickVariant;
+}
+
+async function pickVariant() {
+  const seq = ++resolveSeq;
+  const untouched = $("stem").value === resolved.stem;
+  try {
+    const info = await call(`/lora-companion/dl/resolve?url=${encodeURIComponent($("url").value.trim())}&file_id=${$("variant").value}`);
+    if (seq === resolveSeq) showResolved(info, !untouched);
+  } catch (e) {
+    if (seq === resolveSeq) $("preview").innerHTML = `<div class="preview err">${esc(e.message)}</div>`;
+  }
 }
 
 async function resolveUrl() {
@@ -202,6 +220,7 @@ $("url").oninput = () => {
   urlTimer = setTimeout(resolveUrl, 400);
 };
 $("stem-reset").onclick = () => { if (resolved) $("stem").value = resolved.stem; };
+$("stem-original").onclick = () => { if (resolved) $("stem").value = resolved.file_name.replace(/\.[^.]*$/, ""); };
 
 $("submit").onclick = async () => {
   if (!resolved) return;
@@ -209,7 +228,7 @@ $("submit").onclick = async () => {
   $("submit-msg").textContent = "";
   try {
     const job = await call("/lora-companion/dl/jobs", {
-      url: $("url").value.trim(), subdir: $("subdir").value, stem: $("stem").value, note: $("note").value,
+      url: $("url").value.trim(), subdir: $("subdir").value, stem: $("stem").value, note: $("note").value, file_id: resolved.file_id,
     });
     $("submit-msg").textContent = `Queued: ${job.stem}${job.ext}`;
     $("url").value = $("stem").value = $("note").value = "";

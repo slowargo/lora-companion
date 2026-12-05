@@ -227,7 +227,7 @@ async def dl_set_config(request):
 
 @routes.get("/lora-companion/dl/resolve")
 async def dl_resolve(request):
-  return await _dl_call(downloader.resolve, request.query.get("url", ""))
+  return await _dl_call(downloader.resolve, request.query.get("url", ""), request.query.get("file_id", ""))
 
 
 @routes.get("/lora-companion/dl/jobs")
@@ -239,7 +239,7 @@ async def dl_jobs(request):
 async def dl_submit(request):
   b = await _body(request)
   return await _dl_call(DOWNLOADER.submit, str(b.get("url", "")), str(b.get("subdir", "")),
-                        str(b.get("stem", "")), str(b.get("note", "")))
+                        str(b.get("stem", "")), str(b.get("note", "")), str(b.get("file_id", "")))
 
 
 @routes.post("/lora-companion/dl/jobs/{id}/{action}")
