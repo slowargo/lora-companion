@@ -131,8 +131,9 @@ _dl_start.start()
 
 # Hooks for comfyui-slowargo_hot_reload (looked up by name; unused without it).
 def hot_reload_busy():
-  # A new copy's downloader would restart a running download from scratch: wait for it.
-  return DOWNLOADER.busy()
+  # A new copy's downloader would restart a running download from scratch, and a submit/action still
+  # in its worker thread would land in the old copy's job list (then overwritten by the new one): wait.
+  return _dl_inflight > 0 or DOWNLOADER.busy()
 
 
 def hot_reload_unload():
@@ -217,11 +218,18 @@ async def dl_page(request):
   return web.FileResponse(_PAGE, headers={"Cache-Control": "no-cache"})
 
 
+_dl_inflight = 0  # _dl_call()s whose worker thread has not returned; only touched on the event loop
+
+
 async def _dl_call(fn, *args):
+  global _dl_inflight
+  _dl_inflight += 1
   try:
     return web.json_response(await asyncio.to_thread(fn, *args))
   except (ValueError, KeyError, OSError) as e:  # requests errors are OSErrors
     return web.json_response({"error": str(e)}, status=400)
+  finally:
+    _dl_inflight -= 1
 
 
 async def _body(request):
