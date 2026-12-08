@@ -18,7 +18,6 @@ from server import PromptServer
 from .lc.store import Store, LOG
 from .lc.scan import used_loras
 from .lc.fingerprint import lora_type
-from .lc import backfill
 from .lc import downloader
 
 NODE_CLASS_MAPPINGS = {}
@@ -51,13 +50,11 @@ def _push(stats):
     PromptServer.instance.send_sync("lora-companion.stats", {"stats": stats})
 
 
-def _record(prompt, prompt_id, outputs, cached, executed):
+def _record(prompt, outputs, cached, executed):
   try:
     uses = used_loras(prompt, outputs, cached, folder_paths.get_filename_list("loras"), executed)
     if uses:
-      _push(STORE.record_uses(uses, prompt_id))
-    else:
-      STORE.last_prompt_id = prompt_id
+      _push(STORE.record_uses(uses))
   except Exception:
     logging.exception("%s failed to record LoRA usage", LOG)
 
@@ -73,7 +70,7 @@ def _after_execute(executor, prompt, prompt_id, outputs, executed):
     elif event == "execution_cached":
       cached = data.get("nodes") or []
   if ok:
-    _submit(_record, prompt, prompt_id, list(outputs or []), cached,
+    _submit(_record, prompt, list(outputs or []), cached,
             None if executed is None else set(executed))
 
 
@@ -190,25 +187,6 @@ async def api_info(request):
   if data is None:
     return web.json_response({"error": "not found"}, status=404)
   return web.json_response(data)
-
-
-@routes.post("/lora-companion/backfill")
-async def api_backfill(request):
-  """Backfill uses from output PNG metadata. ?apply=1 writes; default is a dry run.
-  Optional JSON body {"aliases": {"old lora name": "current relative path"}} for renamed files."""
-  apply = request.query.get("apply") == "1"
-  try:
-    body = await request.json() if request.can_read_body else {}
-  except ValueError:
-    return web.json_response({"error": "bad request"}, status=400)
-  aliases = body.get("aliases") if isinstance(body, dict) else None
-  if aliases is not None and not (isinstance(aliases, dict)
-                                  and all(isinstance(k, str) and isinstance(v, str) for k, v in aliases.items())):
-    return web.json_response({"error": "aliases must map old name -> current name"}, status=400)
-  summary = await _run(backfill.run, STORE, not apply, None, aliases)
-  if apply:
-    await _run(lambda: _push(STORE.all_stats()))
-  return web.json_response(summary)
 
 
 @routes.post("/lora-companion/vote")

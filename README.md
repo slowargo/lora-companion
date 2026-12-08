@@ -56,38 +56,19 @@ Clone into `ComfyUI/custom_nodes/` and restart ComfyUI. Requires
 
 ## Storage
 
-`ComfyUI/user/lora-companion/stats.db` (SQLite). Each use or vote is stored as an event.
+`ComfyUI/user/lora-companion/stats.db` (SQLite): one row per LoRA with its use, like and dislike counts.
 
 LoRA files are identified by a content fingerprint: a hash of the file size, the safetensors header
 and three 64KB samples of the data. Hashing a file takes milliseconds, and renamed or moved LoRAs keep
 their stats. Two files with identical content share one set of stats.
 
-## Backfill from existing images
-
-Counts past runs from the prompt metadata embedded in PNGs in the output folder:
-
-```sh
-curl -X POST "http://127.0.0.1:8188/lora-companion/backfill"           # dry run, prints a summary
-curl -X POST "http://127.0.0.1:8188/lora-companion/backfill?apply=1"   # write
-```
-
-- Images with the same prompt count as one run.
-- Only images older than the first live count are used.
-- Running the backfill again does not count a run twice.
-- LoRAs that were renamed since can be mapped with a JSON body:
-  `{"aliases": {"old name.safetensors": "folder/new name.safetensors"}}`.
-  The dry run lists names it could not match.
-
-To undo: `DELETE FROM events WHERE source='backfill'`, then restart ComfyUI.
-
 ## API
 
 | Route | |
 |---|---|
-| `GET /lora-companion/stats` | `{stats: {lora: {uses, likes, dislikes, last_used}}}` for every LoRA with events |
+| `GET /lora-companion/stats` | `{stats: {lora: {uses, likes, dislikes, last_used}}}` for every LoRA with any count |
 | `GET /lora-companion/info?file=<lora>` | stats and LoRA type of one file |
 | `POST /lora-companion/vote` | body `{file, kind: "like" \| "dislike", delta: 1 \| -1}` |
-| `POST /lora-companion/backfill` | see above |
 
 Websocket event `lora-companion.stats` carries `{stats: {lora: stats}}` for changed LoRAs.
 

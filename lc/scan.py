@@ -81,16 +81,16 @@ def participants(prompt, outputs, cached_nodes, executed):
 
 
 def used_loras(prompt, outputs, cached_nodes, loras, executed=None):
-  """{relname: (strength, strength_clip)} for one finished run; {} if nothing was recomputed."""
+  """Set of relnames used by one finished run; empty if nothing was recomputed."""
   nodes = participants(prompt, outputs, cached_nodes, executed)
   if not nodes:
-    return {}
-  found = {}
+    return set()
+  found = set()
 
-  def add(name, strength, strength_clip):
+  def add(name):
     rel = match_lora(name, loras)
-    if rel is not None and rel not in found:
-      found[rel] = (strength, strength_clip)
+    if rel is not None:
+      found.add(rel)
 
   for nid in nodes:
     node = prompt[nid]
@@ -109,7 +109,7 @@ def used_loras(prompt, outputs, cached_nodes, loras, executed=None):
         s2 = _num(v.get("strengthTwo")) if "strengthTwo" in v else s
         s2 = (s2 or 0) if has_clip else 0
         if s != 0 or s2 != 0:
-          add(v["lora"], s, s2 if "strengthTwo" in v else None)
+          add(v["lora"])
       continue
     name = inputs.get("lora_name")
     if not isinstance(name, str):
@@ -118,5 +118,5 @@ def used_loras(prompt, outputs, cached_nodes, loras, executed=None):
     strengths = [s for s in strengths if s is not None]
     if strengths and all(s == 0 for s in strengths):
       continue
-    add(name, _num(inputs.get("strength_model", inputs.get("strength"))), _num(inputs.get("strength_clip")))
+    add(name)
   return found
