@@ -27,6 +27,23 @@ WEB_DIRECTORY = "./web"
 
 STORE = Store(os.path.join(folder_paths.get_user_directory(), "lora-companion", "stats.db"))
 _worker = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="lora-companion")
+_pending = 0  # _worker tasks submitted and not finished (hot_reload_busy)
+_pending_lock = threading.Lock()
+
+
+def _task_done(_):
+  global _pending
+  with _pending_lock:
+    _pending -= 1
+
+
+def _submit(fn, *args):
+  global _pending
+  with _pending_lock:
+    _pending += 1
+  fut = _worker.submit(fn, *args)
+  fut.add_done_callback(_task_done)
+  return fut
 
 
 def _push(stats):
@@ -56,8 +73,8 @@ def _after_execute(executor, prompt, prompt_id, outputs, executed):
     elif event == "execution_cached":
       cached = data.get("nodes") or []
   if ok:
-    _worker.submit(_record, prompt, prompt_id, list(outputs or []), cached,
-                   None if executed is None else set(executed))
+    _submit(_record, prompt, prompt_id, list(outputs or []), cached,
+            None if executed is None else set(executed))
 
 
 # The per-node execution.execute() gets the prompt's `executed` set (nodes actually computed this
@@ -118,7 +135,7 @@ execution.PromptExecutor.execute = _execute
 
 # Fingerprint all LoRA files once in the background so the chooser counts and renamed files are
 # ready without a delay on first use. Delayed so it does not compete with startup model loads.
-_warm = threading.Timer(20.0, lambda: _worker.submit(STORE.warm))
+_warm = threading.Timer(20.0, lambda: _submit(STORE.warm))
 _warm.daemon = True
 _warm.start()
 
@@ -132,12 +149,14 @@ _dl_start.start()
 # Hooks for comfyui-slowargo_hot_reload (looked up by name; unused without it).
 def hot_reload_busy():
   # A new copy's downloader would restart a running download from scratch, and a submit/action still
-  # in its worker thread would land in the old copy's job list (then overwritten by the new one): wait.
-  return _dl_inflight > 0 or DOWNLOADER.busy()
+  # in its worker thread would land in the old copy's job list (then overwritten by the new one).
+  # A record/vote still queued on _worker (a run's record is submitted before the queue looks idle)
+  # would commit after the new copy loaded its totals, which then miss it: wait for all of them.
+  return _pending > 0 or _dl_inflight > 0 or DOWNLOADER.busy()
 
 
 def hot_reload_unload():
-  # Called on this copy after a new one loaded. Queued record tasks still run before the worker exits.
+  # Called on this copy after a new one loaded; hot_reload_busy() made sure _worker is idle.
   _warm.cancel()
   _dl_start.cancel()
   DOWNLOADER.stop()
@@ -147,7 +166,7 @@ routes = PromptServer.instance.routes
 
 
 def _run(fn, *args):
-  return asyncio.get_running_loop().run_in_executor(_worker, fn, *args)
+  return asyncio.wrap_future(_submit(fn, *args))
 
 
 @routes.get("/lora-companion/stats")
