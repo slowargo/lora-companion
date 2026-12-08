@@ -374,6 +374,7 @@ class Downloader:
       job["speed"] = 0
     self.cancel = set()
     self.thread = None
+    self.stopped = False
 
   def start(self):
     self.thread = threading.Thread(target=self._loop, name="lora-companion-dl", daemon=True)
@@ -452,8 +453,16 @@ class Downloader:
       self.jobs = [j for j in self.jobs if j["status"] != "done"]
       self._save()
 
+  def busy(self):
+    return any(j["status"] in ("downloading", "info") for j in self.jobs)
+
+  def stop(self):
+    with self.lock:
+      self.stopped = True
+      self.lock.notify_all()
+
   def _loop(self):
-    while True:
+    while not self.stopped:
       try:
         self._step()
       except Exception:
@@ -462,6 +471,8 @@ class Downloader:
 
   def _step(self):
     with self.lock:
+      if self.stopped:
+        return
       job = next((j for j in self.jobs if j["status"] == "queued"), None)
       if job is None:
         self.lock.wait()

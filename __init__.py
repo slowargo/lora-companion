@@ -64,7 +64,8 @@ def _after_execute(executor, prompt, prompt_id, outputs, executed):
 # run; cache hits are served without it and lazily skipped branches never run). Capture that set
 # object so the run's real participants are known.
 _tls = threading.local()
-_orig_execute_node = execution.execute
+# Hot reload re-runs this module: wrap the original, not the previous copy of this wrapper.
+_orig_execute_node = getattr(execution.execute, "_lc_orig", execution.execute)
 
 
 async def _execute_node(*args, **kwargs):
@@ -77,6 +78,7 @@ async def _execute_node(*args, **kwargs):
   return await _orig_execute_node(*args, **kwargs)
 
 
+_execute_node._lc_orig = _orig_execute_node
 execution.execute = _execute_node
 _warned = []
 
@@ -86,7 +88,7 @@ def _warn_capture_once():
     _warned.append(1)
     logging.warning("%s could not capture the executed-node set; counting by graph reachability", LOG)
 
-_orig_execute = execution.PromptExecutor.execute
+_orig_execute = getattr(execution.PromptExecutor.execute, "_lc_orig", execution.PromptExecutor.execute)
 
 
 def _execute(self, prompt, prompt_id, extra_data={}, execute_outputs=[], *args, **kwargs):
@@ -111,6 +113,7 @@ def _execute(self, prompt, prompt_id, extra_data={}, execute_outputs=[], *args, 
   return result
 
 
+_execute._lc_orig = _orig_execute
 execution.PromptExecutor.execute = _execute
 
 # Fingerprint all LoRA files once in the background so the chooser counts and renamed files are
@@ -124,6 +127,20 @@ DOWNLOADER = downloader.Downloader()
 _dl_start = threading.Timer(10.0, DOWNLOADER.start)
 _dl_start.daemon = True
 _dl_start.start()
+
+
+# Hooks for comfyui-slowargo_hot_reload (looked up by name; unused without it).
+def hot_reload_busy():
+  # A new copy's downloader would restart a running download from scratch: wait for it.
+  return DOWNLOADER.busy()
+
+
+def hot_reload_unload():
+  # Called on this copy after a new one loaded. Queued record tasks still run before the worker exits.
+  _warm.cancel()
+  _dl_start.cancel()
+  DOWNLOADER.stop()
+  _worker.shutdown(wait=False)
 
 routes = PromptServer.instance.routes
 
